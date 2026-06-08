@@ -1,0 +1,1169 @@
+
+
+import groovy.transform.Field
+import java.util.concurrent.ConcurrentHashMap
+import org.slf4j.Logger
+import org.slf4j.LoggerFactory
+import com.atlassian.jira.component.ComponentAccessor
+import com.atlassian.jira.issue.Issue
+import com.atlassian.jira.issue.comments.Comment
+import com.atlassian.jira.issue.comments.CommentManager
+import com.atlassian.jira.issue.fields.CustomField
+import com.onresolve.scriptrunner.runner.rest.common.CustomEndpointDelegate
+import groovy.json.JsonBuilder
+import groovyx.net.http.RESTClient
+import groovyx.net.http.ContentType
+import org.apache.http.HttpRequest
+import org.apache.http.HttpRequestInterceptor
+import org.apache.http.protocol.HttpContext
+import groovy.transform.BaseScript
+import javax.crypto.Cipher
+import javax.crypto.spec.SecretKeySpec
+import javax.ws.rs.core.MediaType
+import javax.ws.rs.core.MultivaluedMap
+import javax.ws.rs.core.Response
+import java.util.concurrent.CompletableFuture
+import org.apache.http.impl.client.DefaultHttpClient
+import groovy.transform.CompileDynamic
+import com.atlassian.jira.user.ApplicationUser
+import com.riadalabs.jira.plugins.insight.channel.external.api.facade.ObjectFacade
+import com.riadalabs.jira.plugins.insight.channel.external.api.facade.IQLFacade
+import com.riadalabs.jira.plugins.insight.channel.external.api.facade.ObjectTypeAttributeFacade
+import com.riadalabs.jira.plugins.insight.services.model.ObjectBean
+
+// ============================================================
+// SHARED FIELDS
+// ============================================================
+
+@Field TTLCacheRouting routingCache = new TTLCacheRouting()
+@Field Logger log = LoggerFactory.getLogger("AIRoutingRecommendationScript")
+
+String PROCESSING_MARKER = "__PROCESSING__"
+
+// Patterns for directive / AI-generated comments to filter out when building the prompt
+@Field List<String> ROUTING_DIRECTIVE_PATTERNS = [
+    /(?i)^AI ROUTING RECOMMENDATION/,
+    /(?i)^AI ROUTING RE-EVALUATION/,
+    /(?i)this ticket is routing to/,
+    /(?i)please forward to/,
+    /(?i)routing to resolver\s?group/,
+    /(?i)forwarded to/,
+    /(?i)reassign(ing|ed) to/,
+    /(?i)^Resolver Group:/
+]
+
+// Pattern to identify AI-generated routing comments specifically
+@Field String AI_ROUTING_COMMENT_MARKER = "AI ROUTING RECOMMENDATION"
+@Field String AI_ROUTING_REEVAL_MARKER  = "AI ROUTING RE-EVALUATION"
+
+@BaseScript CustomEndpointDelegate delegate
+
+// ============================================================
+// ENDPOINT 1: Trigger AI Routing Recommendation Button
+// ============================================================
+aiRoutingRecommendation { MultivaluedMap queryParams ->
+    log.warn("=== AI Routing Recommendation Button Triggered ===")
+
+    def issueKey = queryParams.getFirst("issueKey") as String
+
+    if (!issueKey) {
+        log.error("No issue key provided")
+        return createRoutingErrorDialog("No issue key provided. Please access this from an issue page.", null, null)
+    }
+
+    def issueManager = ComponentAccessor.getIssueManager()
+    Issue issue = issueManager.getIssueByCurrentKey(issueKey)
+
+    if (!issue) {
+        return createRoutingErrorDialog("Issue not found: ${issueKey}", issueKey, null)
+    }
+
+    def issueSummary = issue.summary as String
+
+    // Auto-cleanup expired cache entries
+    def cleanedCount = routingCache.cleanupExpired()
+    if (cleanedCount > 0) {
+        log.warn("Cleaned up ${cleanedCount} expired routing cache entries")
+    }
+
+    try {
+        // Check if already processing
+        def existingEntry = routingCache.get(issueKey)
+        if (existingEntry != null) {
+            if (existingEntry == PROCESSING_MARKER) {
+                log.warn("Issue ${issueKey} routing is already being processed")
+                return createRoutingAlreadyProcessingDialog(issueKey, issueSummary)
+            }
+        }
+
+        // --------------------------------------------------------
+        // SCENARIO 1: Only the AI routing automation comment exists
+        // No new information — skip Gemini entirely, Option C behavior
+        // --------------------------------------------------------
+        CommentManager commentManager = ComponentAccessor.getCommentManager()
+        List<Comment> allComments = commentManager.getComments(issue)
+
+        boolean hasOnlyAutomationComment = checkOnlyAutomationCommentExists(allComments)
+
+        if (hasOnlyAutomationComment) {
+            log.warn("Scenario 1: Only automation routing comment exists for ${issueKey}. Skipping Gemini call.")
+            return createNoChangeDialog(issueKey, issueSummary, "SCENARIO_1")
+        }
+
+        // --------------------------------------------------------
+        // SCENARIO 2+: New substantive comments exist — call Gemini
+        // --------------------------------------------------------
+        routingCache.put(issueKey, PROCESSING_MARKER)
+
+        CompletableFuture.runAsync {
+            try {
+                log.warn("Starting async AI routing generation for ${issueKey}")
+                generateAIRoutingAsync(issueKey)
+            } catch (Exception e) {
+                log.error("Error in async AI routing generation for ${issueKey}", e)
+                routingCache.put(issueKey, "ERROR:${e.message}")
+            }
+        }
+
+        return createRoutingLoadingDialog(issueKey, issueSummary)
+
+    } catch (Exception e) {
+        log.error("Critical error in aiRoutingRecommendation endpoint", e)
+        return createRoutingErrorDialog("Critical error: ${e.message}", issueKey, issueSummary)
+    }
+}
+
+// ============================================================
+// ENDPOINT 2: Poll for routing status
+// ============================================================
+checkRoutingStatus { MultivaluedMap queryParams ->
+    log.warn("=== Check Routing Status Called ===")
+
+    try {
+        def issueKey = queryParams.getFirst("issueKey") as String
+
+        if (!issueKey) {
+            return Response.status(400).entity([error: "Missing issueKey"]).build()
+        }
+
+        String status = routingCache.get(issueKey)
+
+        if (status == null) {
+            return Response.ok([
+                status: "error",
+                error : "No processing record found. Request may have expired or timed out."
+            ]).build()
+        } else if (status == PROCESSING_MARKER) {
+            return Response.ok([status: "processing"]).build()
+        } else if (status.startsWith("ERROR:")) {
+            def errorMessage = status.substring(6)
+            routingCache.remove(issueKey)
+            return Response.ok([
+                status: "error",
+                error : errorMessage
+            ]).build()
+        } else if (status.startsWith("NO_CHANGE:")) {
+            // Scenario 2: Gemini called, same resolver group confirmed
+            def resolverGroup = status.substring(10)
+            routingCache.remove(issueKey)
+            return Response.ok([
+                status       : "no_change",
+                resolverGroup: resolverGroup
+            ]).build()
+        } else if (status.startsWith("UPDATED:")) {
+            // Scenario 2: Gemini called, different resolver group
+            def summary = status.substring(8)
+            routingCache.remove(issueKey)
+            return Response.ok([
+                status : "updated",
+                summary: summary
+            ]).build()
+        } else {
+            // Fallback — treat as complete
+            def summary = status
+            routingCache.remove(issueKey)
+            return Response.ok([
+                status : "updated",
+                summary: summary
+            ]).build()
+        }
+
+    } catch (Exception e) {
+        log.error("=== Error in Routing Status Check ===", e)
+        return Response.status(500).entity([error: e.message]).build()
+    }
+}
+
+// ============================================================
+// MAIN ASYNC GENERATION
+// ============================================================
+@CompileDynamic
+def generateAIRoutingAsync(String issueKey) {
+    try {
+        log.warn("Async routing generation started for ${issueKey}")
+
+        def issueManager = ComponentAccessor.getIssueManager()
+        Issue currentIssue = issueManager.getIssueByCurrentKey(issueKey)
+
+        if (!currentIssue) {
+            routingCache.put(issueKey, "ERROR:Issue not found: ${issueKey}")
+            return
+        }
+
+        // Filter comments — remove directive/automation comments
+        CommentManager commentManager = ComponentAccessor.getCommentManager()
+        List<Comment> allComments = commentManager.getComments(currentIssue)
+        List<Comment> substantiveComments = filterDirectiveComments(allComments)
+
+        // Get existing AI routing comment for comparison later
+        Comment existingRoutingComment = findLatestAIRoutingComment(allComments)
+
+        // Fetch resolver groups from Insight — same as automation
+        List<Map> resolverGroups = fetchResolverGroupsFromInsight()
+        if (!resolverGroups || resolverGroups.isEmpty()) {
+            log.warn("No resolver groups fetched for ${issueKey} — Gemini will have no groups to route against")
+        } else {
+            log.warn("Fetched ${resolverGroups.size()} resolver groups for ${issueKey}")
+        }
+
+        // Build prompt
+        String prompt = buildRoutingPrompt(currentIssue, substantiveComments, resolverGroups)
+        String systemInstruction = getRoutingSystemInstruction()
+
+        // Call Gemini API
+        def geminiApiKey = SecureApiKeyStorageRouting.getApiKey("gemini-api")
+        def baseUrl = "https://34-111-99-134.nip.io/"
+        def client = new RESTClient(baseUrl)
+
+        def requestBodyMap = [
+            contents         : [
+                [
+                    role : "user",
+                    parts: [[text: prompt]]
+                ]
+            ],
+            systemInstruction: [
+                role : "system",
+                parts: [[text: systemInstruction]]
+            ],
+            generationConfig : [
+                temperature     : 0.05,
+                maxOutputTokens : 6000,
+                topP            : 0.8,
+                topK            : 20,
+                candidateCount  : 1,
+                responseMimeType: "text/plain"
+            ]
+        ]
+
+        def jsonRequestBody = new JsonBuilder(requestBodyMap).toString()
+
+        ((DefaultHttpClient) client.client).addRequestInterceptor(new HttpRequestInterceptor() {
+            void process(HttpRequest httpRequest, HttpContext httpContext) {
+                httpRequest.addHeader('x-api-key', geminiApiKey)
+                httpRequest.addHeader('Content-Type', 'application/json')
+            }
+        })
+
+        def response = client.post(
+            path               : '/gemini/v1beta/models/gemini-3.5-flash:generateContent',
+            body               : jsonRequestBody,
+            requestContentType : ContentType.JSON
+        )
+
+        try {
+            def statusCode = response['status'] as Integer
+            def data = response['data']
+
+            if (statusCode == 200 && data != null) {
+                def candidates = data['candidates'] as List
+
+                if (candidates != null && candidates.size() > 0) {
+                    def firstCandidate = candidates.get(0) as Map
+                    def content = firstCandidate['content'] as Map
+
+                    if (content != null) {
+                        def parts = content['parts'] as List
+
+                        if (parts != null && parts.size() > 0) {
+                            def firstPart = parts.get(0) as Map
+                            String newRecommendation = firstPart['text'] as String
+
+                            // --------------------------------------------------------
+                            // SCENARIO 2 COMPARISON: same resolver group + confidence?
+                            // --------------------------------------------------------
+                            if (existingRoutingComment != null) {
+                                def existing = extractRoutingInfo(existingRoutingComment.body)
+                                def newInfo = extractRoutingInfo(newRecommendation)
+
+                                log.warn("Scenario 2 comparison for ${issueKey}:")
+                                log.warn("  Existing -> resolverGroup: [${existing.resolverGroup}] confidence: [${existing.confidence}]")
+                                log.warn("  New      -> resolverGroup: [${newInfo.resolverGroup}] confidence: [${newInfo.confidence}]")
+
+                                boolean sameResolverGroup = existing.resolverGroup &&
+                                    newInfo.resolverGroup &&
+                                    existing.resolverGroup.trim().equalsIgnoreCase(newInfo.resolverGroup.trim())
+
+                                boolean sameConfidence = existing.confidence &&
+                                    newInfo.confidence &&
+                                    existing.confidence.trim().equalsIgnoreCase(newInfo.confidence.trim())
+
+                                log.warn("  sameResolverGroup=${sameResolverGroup} sameConfidence=${sameConfidence}")
+
+                                if (sameResolverGroup && sameConfidence) {
+                                    // OPTION C — Scenario 2: same result, post short confirmation
+                                    log.warn("Scenario 2: Routing unchanged for ${issueKey}. Posting short confirmation comment.")
+                                    postConfirmationComment(currentIssue, newInfo.resolverGroup, newInfo.confidence)
+                                    routingCache.put(issueKey, "NO_CHANGE:${newInfo.resolverGroup}")
+                                    return
+                                } else {
+                                    log.warn("Scenario 2: Routing changed for ${issueKey}. Posting full updated recommendation.")
+                                }
+                            } else {
+                                log.warn("No existing routing comment found for ${issueKey} — treating as first-time evaluation.")
+                            }
+
+                            // Different result (or no prior routing comment) — post full recommendation
+                            log.warn("New/updated routing recommendation for ${issueKey}. Posting full comment.")
+                            postFullRoutingComment(currentIssue, newRecommendation, existingRoutingComment != null)
+                            routingCache.put(issueKey, "UPDATED:${newRecommendation}")
+
+                        } else {
+                            routingCache.put(issueKey, "ERROR:No parts in content")
+                        }
+                    } else {
+                        routingCache.put(issueKey, "ERROR:No content in candidate")
+                    }
+                } else {
+                    routingCache.put(issueKey, "ERROR:No candidates in API response")
+                }
+            } else {
+                routingCache.put(issueKey, "ERROR:API returned status ${statusCode}")
+            }
+        } catch (Exception parseEx) {
+            log.error("Error parsing Gemini routing response", parseEx)
+            routingCache.put(issueKey, "ERROR:Failed to parse API response - ${parseEx.message}")
+        }
+
+    } catch (Exception e) {
+        log.error("=== Error in Async Routing Generation ===", e)
+        routingCache.put(issueKey, "ERROR:${e.message}")
+    }
+}
+
+// ============================================================
+// COMMENT FILTERING
+// ============================================================
+
+/**
+ * Returns true if the ONLY comment on the ticket is from the AI routing automation.
+ * In this case we skip the Gemini call entirely (Scenario 1 — Option C).
+ */
+boolean checkOnlyAutomationCommentExists(List<Comment> allComments) {
+    if (allComments == null || allComments.isEmpty()) {
+        return false // No comments at all — treat as new, let Gemini run
+    }
+
+    // Check if all comments are either AI routing comments or directive comments
+    boolean allAreAutomationOrDirective = allComments.every { Comment comment ->
+        isAIRoutingComment(comment) || isDirectiveComment(comment)
+    }
+
+    // Also ensure at least one AI routing comment actually exists
+    boolean hasRoutingComment = allComments.any { isAIRoutingComment(it) }
+
+    return allAreAutomationOrDirective && hasRoutingComment
+}
+
+/**
+ * Filters out directive and AI-generated routing comments.
+ * Returns only substantive user comments for prompt building.
+ */
+List<Comment> filterDirectiveComments(List<Comment> allComments) {
+    if (allComments == null) return []
+
+    return allComments.findAll { Comment comment ->
+        !isAIRoutingComment(comment) && !isDirectiveComment(comment)
+    }
+}
+
+boolean isAIRoutingComment(Comment comment) {
+    if (!comment?.body) return false
+    String body = comment.body.trim()
+
+    // Match all Jira formatting variants of the header:
+    // Plain:              "AI ROUTING RECOMMENDATION"
+    // Bold:               "*AI ROUTING RECOMMENDATION*"
+    // Underline+Bold:     "+*AI ROUTING RECOMMENDATION*+"
+    // Re-evaluation:      "AI ROUTING RE-EVALUATION" (and its formatted variants)
+    return body =~ /(?i)^[+*]*AI ROUTING RECOMMENDATION[+*]*/  ||
+           body =~ /(?i)^[+*]*AI ROUTING RE-EVALUATION[+*]*/
+}
+
+boolean isDirectiveComment(Comment comment) {
+    if (!comment?.body) return false
+    String body = comment.body.trim()
+    return ROUTING_DIRECTIVE_PATTERNS.any { pattern ->
+        body =~ pattern
+    }
+}
+
+/**
+ * Finds the most recent AI routing automation comment.
+ */
+Comment findLatestAIRoutingComment(List<Comment> allComments) {
+    if (allComments == null || allComments.isEmpty()) return null
+
+    return allComments.reverse().find { isAIRoutingComment(it) }
+}
+
+// ============================================================
+// ROUTING INFO EXTRACTION
+// ============================================================
+
+/**
+ * Parses resolver group and confidence level from an AI routing comment body.
+ * Used for Scenario 2 comparison — pure string matching, no AI needed.
+ */
+Map extractRoutingInfo(String commentBody) {
+    if (!commentBody) return [resolverGroup: null, confidence: null]
+
+    // Strip all Jira formatting characters (* and +) before matching
+    // so "Resolver Group: *Cyber SOC*" and "Resolver Group: Cyber SOC" both work
+    String stripped = commentBody.replaceAll(/[*+]/, '')
+
+    def resolverGroupMatch = (stripped =~ /(?m)Resolver Group:\s*(.+)/)
+    def confidenceMatch    = (stripped =~ /(?m)Confidence:\s*(\w+)/)
+
+    String resolverGroup = resolverGroupMatch ? resolverGroupMatch[0][1]?.trim() : null
+    String confidence    = confidenceMatch    ? confidenceMatch[0][1]?.trim()    : null
+
+    log.warn("extractRoutingInfo -> resolverGroup=[${resolverGroup}] confidence=[${confidence}]")
+
+    return [resolverGroup: resolverGroup, confidence: confidence]
+}
+
+// ============================================================
+// COMMENT POSTING
+// ============================================================
+
+/**
+ * Posts a short one-liner confirmation comment (Option C — Scenario 2 unchanged).
+ */
+void postConfirmationComment(Issue issue, String resolverGroup, String confidence) {
+    ApplicationUser originalUser = ComponentAccessor.getJiraAuthenticationContext().getLoggedInUser()
+    try {
+        def commentManager = ComponentAccessor.getCommentManager()
+        def userManager = ComponentAccessor.getUserManager()
+        ApplicationUser itsmUser = userManager.getUserByName('DE10E20122')
+
+        if (!itsmUser) {
+            log.warn("User DE10E20122 not found, falling back to current user")
+            itsmUser = originalUser
+        }
+
+        ComponentAccessor.getJiraAuthenticationContext().setLoggedInUser(itsmUser)
+
+        def dateFormat = new java.text.SimpleDateFormat("yyyy-MM-dd HH:mm")
+        String timestamp = dateFormat.format(new Date())
+
+        String commentBody = "AI ROUTING RE-EVALUATION - CONFIRMED\nRe-evaluation completed on ${timestamp}. Recommendation unchanged: ${resolverGroup} (Confidence: ${confidence}).\nNo routing change required. Full reasoning available in the original AI ROUTING RECOMMENDATION comment above."
+
+        commentManager.create(issue, itsmUser, commentBody, true)
+        log.warn("Posted confirmation comment for ${issue.key} as ${itsmUser?.name}")
+
+    } catch (Exception e) {
+        log.error("Failed to post confirmation comment for ${issue.key}", e)
+        throw e
+    } finally {
+        ComponentAccessor.getJiraAuthenticationContext().setLoggedInUser(originalUser)
+    }
+}
+
+/**
+ * Posts the full updated routing recommendation comment.
+ * Header differs depending on whether this is an update or first-time evaluation.
+ */
+void postFullRoutingComment(Issue issue, String recommendation, boolean isUpdate) {
+    ApplicationUser originalUser = ComponentAccessor.getJiraAuthenticationContext().getLoggedInUser()
+    try {
+        def commentManager = ComponentAccessor.getCommentManager()
+        def userManager = ComponentAccessor.getUserManager()
+        ApplicationUser itsmUser = userManager.getUserByName('DE10E20122')
+
+        if (!itsmUser) {
+            log.warn("User DE10E20122 not found, falling back to current user")
+            itsmUser = originalUser
+        }
+
+        ComponentAccessor.getJiraAuthenticationContext().setLoggedInUser(itsmUser)
+
+        // Gemini output already contains the +*AI ROUTING RECOMMENDATION*+ header from the prompt template.
+        // For re-evaluations (isUpdate=true), prepend the re-evaluation marker so agents can distinguish
+        // a button-triggered re-evaluation from the original automation comment.
+        // For first-time evaluations (isUpdate=false), post the raw Gemini output as-is.
+        String commentBody = isUpdate
+            ? "AI ROUTING RE-EVALUATION - UPDATED\n${recommendation}"
+            : recommendation
+
+        commentManager.create(issue, itsmUser, commentBody, true)
+        log.warn("Posted full routing comment for ${issue.key} as ${itsmUser?.name} (isUpdate: ${isUpdate})")
+
+    } catch (Exception e) {
+        log.error("Failed to post full routing comment for ${issue.key}", e)
+        throw e
+    } finally {
+        ComponentAccessor.getJiraAuthenticationContext().setLoggedInUser(originalUser)
+    }
+}
+
+// ============================================================
+// PROMPT BUILDING
+// ============================================================
+
+def buildRoutingPrompt(Issue issue, List<Comment> substantiveComments, List<Map> resolverGroups) {
+    log.warn("Building routing re-evaluation prompt for ${issue.key}")
+
+    def dateFormat = new java.text.SimpleDateFormat("yyyy-MM-dd HH:mm")
+    String createdDate = issue.created ? dateFormat.format(issue.created) : 'Not available'
+    String updatedDate = issue.updated ? dateFormat.format(issue.updated) : 'Not available'
+
+    String assignee = issue.assignee?.displayName ?: 'Unassigned'
+    String reporter = issue.reporter?.displayName ?: 'Unknown'
+
+    // Assets custom fields — same as automation
+    def applicationProblem = getAssetsFieldValueRouting(issue, "customfield_29600") ?: "Not specified"
+    def sapEnvironment     = getAssetsFieldValueRouting(issue, "customfield_20074") ?: "Not specified"
+    def sapInstances       = getAssetsFieldValueRouting(issue, "customfield_20826") ?: "Not specified"
+    def application        = getAssetsFieldValueRouting(issue, "customfield_18008") ?: "Not specified"
+
+    // Standard custom fields
+    def module = getCustomFieldValueRouting(issue, "Module") ?: "Not specified"
+    def entity = getCustomFieldValueRouting(issue, "Entity") ?: "Not specified"
+
+    // Format substantive comments only (directive/routing comments already filtered)
+    String filteredComments = substantiveComments.collect { Comment it ->
+        "Comment from ${it.authorFullName} (${dateFormat.format(it.created)}):\n${it.body}\n"
+    }.join("\n---\n")
+
+    // Format resolver groups list — same structure as automation
+    String resolverGroupsList = resolverGroups.collect { group ->
+        "*${group.name}*\n${group.description ?: 'No description available'}"
+    }.join("\n\n")
+
+    return """You are an expert ITSM ticket routing analyst. This ticket has been updated with new information since the original AI routing recommendation was made. Re-analyze the ticket using ALL available information — including the new comments — and determine whether the routing should change.
+
+*IMPORTANT: This is a RE-EVALUATION. New comments have been added to the ticket since the original routing. Weigh the most recent comments heavily as they may clarify, expand, or contradict the original scope.*
+
+<ticket_details>
+*INCOMING TICKET DETAILS:*
+Ticket: ${issue.key}
+Summary: ${issue.summary}
+Description: ${issue.description ?: 'No description provided.'}
+Priority: ${issue.priority?.name ?: 'Not set'}
+Status: ${issue.status?.name}
+Type: ${issue.issueType?.name}
+Reporter: ${reporter}
+Assignee: ${assignee}
+Created: ${createdDate}
+Last Updated: ${updatedDate}
+</ticket_details>
+
+<additional_context>
+*ADDITIONAL CONTEXT FROM CUSTOM FIELDS:*
+Application/System: ${applicationProblem}
+Affected Application: ${application}
+SAP Environment: ${sapEnvironment}
+SAP Instances: ${sapInstances}
+Module: ${module}
+Entity: ${entity}
+</additional_context>
+
+<new_comments>
+${filteredComments ? "*NEW SUBSTANTIVE COMMENTS (directive/routing comments excluded):*\n${filteredComments}" : "No new substantive comments."}
+</new_comments>
+
+<resolver_groups>
+*AVAILABLE RESOLVER GROUPS:*
+${resolverGroupsList ?: 'No resolver groups available.'}
+</resolver_groups>
+
+<analysis_process>
+*YOUR ANALYSIS PROCESS:*
+
+*STEP 1: IDENTIFY CANDIDATE RESOLVER GROUPS*
+Review all resolver groups and identify 2-3 candidates that could potentially handle this ticket based on keyword overlap with their descriptions. Take new comments into account — they may introduce new keywords or technologies not present in the original description.
+
+*STEP 2: DIFFERENTIATION ANALYSIS*
+For each candidate, analyze:
+- *Positive signals*: Keywords/concepts in the ticket (including new comments) that match this resolver group's description
+- *Negative signals*: Keywords/concepts that are MISSING from the ticket but are characteristic of this resolver group's specialty
+- *Specificity score*: How specific is the resolver group's description? (More specific descriptions = higher match when keywords align)
+
+*STEP 3: DISAMBIGUATION RULES*
+When multiple resolver groups have overlapping keywords:
+- Prefer the group whose description mentions MORE SPECIFIC technologies/vendors/systems that appear in the ticket
+- If a resolver group's description mentions a specific vendor/provider (e.g., DXC, AWS, Azure, specific software), only route there if that vendor/provider is mentioned or strongly implied in the ticket
+- If the ticket is generic, prefer the resolver group with the BROADER/MORE GENERAL description
+- Check if the ticket or new comments mention any hostnames, URLs, or system identifiers that might indicate the responsible team
+- If new comments CHANGE the scope (e.g., original description mentioned SAP but a comment clarifies it is actually a network issue), the comments take priority
+
+*STEP 4: MAKE RECOMMENDATION*
+Based on your analysis, provide ONE of two responses:
+</analysis_process>
+
+<output_format>
+*SCENARIO A - HIGH CONFIDENCE ROUTING:*
+
+Use this EXACT format (use single asterisks * for bold in Jira):
+
++*AI ROUTING RECOMMENDATION*+
+Resolver Group: *[Exact name from the list above]*
+Confidence: *[High/Medium]*
+Reasoning: [Explain your differentiation analysis — why this group over other similar candidates. Mention what positive signals matched AND what negative signals ruled out other candidates. If new comments influenced the decision, state that explicitly.]
+*Alternative Considerations:*
+- *[Group Name]:* [Why you ruled it out]
+- *[Group Name]:* [Why you ruled it out]
+
+*SCENARIO B - LOW CONFIDENCE / MISSING INFORMATION:*
+
+Use this EXACT format (use single asterisks * for bold in Jira):
+
+*INSUFFICIENT INFORMATION*
+Unable to route confidently.
+*Missing Information:* [List what specific details would help differentiate between candidate resolver groups]
+*Suggested Questions for Reporter:*
+1. [Specific question to disambiguate between candidates]
+2. [Another specific question]
+3. [Additional question if needed]
+*Candidate Groups Under Consideration:*
+- [Group 1]
+- [Group 2]
+- [Group 3]
+</output_format>
+
+<formatting_rules>
+*CRITICAL FORMATTING RULES:*
+- Use single asterisks (*text*) for bold, NOT double asterisks
+- Use bullet points for lists under Alternative Considerations
+- Keep resolver group names in bold when listing alternatives
+- Do NOT use markdown code blocks (```) in your response
+- Do NOT use double asterisks (**) anywhere in your response
+</formatting_rules>
+
+<principles>
+*IMPORTANT PRINCIPLES:*
+- Specificity wins: If a resolver group mentions a specific vendor/technology and the ticket mentions it too, that's a strong match
+- Absence matters: If a resolver group's description emphasizes a specific vendor/provider that's NOT in the ticket, that's a signal NOT to route there
+- Generic tickets → generic resolver groups (broader descriptions)
+- Specific tickets → specific resolver groups (narrow scope descriptions)
+- New comments override original description when they clarify or correct the scope
+- When in doubt between 2+ similar groups, use SCENARIO B and ask for clarification
+- Do NOT reference or repeat the original routing recommendation — evaluate the ticket independently
+</principles>
+
+<examples>
+*EXAMPLES OF DIFFERENTIATION LOGIC:*
+Example 1: Ticket mentions "Windows server updates" but no vendor/provider
+- Candidate A: "Support for DXC-operated Windows servers" (mentions specific provider "DXC")
+- Candidate B: "Cloud services and Azure infrastructure" (general cloud/Azure focus)
+- *Decision*: No DXC mentioned → DXC is a negative signal for Candidate A → Route to Candidate B
+
+Example 2: Ticket mentions "SAP print queue cleanup on DXC server"
+- Candidate A: "DXC Windows platform maintenance including SAP print servers"
+- Candidate B: "General SAP support and configuration"
+- *Decision*: Both match SAP, but "DXC server" is explicit → Strong positive for Candidate A → Route to Candidate A
+
+Example 3: New comment says "Actually this is a network firewall issue, not an SAP issue"
+- Original description mentioned SAP → original routing was to SAP Operations
+- New comment changes the scope entirely
+- *Decision*: New comment takes priority → re-evaluate against network/firewall resolver groups
+</examples>
+
+Now analyze the ticket above using this multi-step process and provide your re-evaluation recommendation."""
+}
+
+// ============================================================
+// SYSTEM INSTRUCTION
+// ============================================================
+
+def getRoutingSystemInstruction() {
+    return """You are an expert ITSM (IT Service Management) ticket routing specialist with 15+ years of experience in enterprise IT support operations.
+
+Your role is to help First Level Support (Helpdesk) agents quickly and accurately re-evaluate ticket routing when new information has been added, or identify when more information is still needed from the reporter.
+
+Key principles:
+1. *Accuracy over Speed*: Only recommend routing when you have high confidence (70%+ match)
+2. *Grounded in Documentation*: Base your decisions ONLY on the resolver group descriptions provided
+3. *New Information Priority*: Recent comments may change the scope \u2014 always weigh them heavily
+4. *Specific Information Requests*: When asking for more details, be specific about what information will help with routing
+5. *Avoid Hallucinations*: Never recommend a resolver group that isn't in the provided list
+6. *Think Like a Helpdesk Agent*: Consider what would be most helpful for a Level 1 support person
+
+Your analysis reduces ticket reassignments ("ping-pong"), speeds up resolution times, and improves first-contact resolution rates."""
+}
+
+// ============================================================
+// FETCH RESOLVER GROUPS FROM INSIGHT/ASSETS
+// ============================================================
+
+@CompileDynamic
+List<Map> fetchResolverGroupsFromInsight() {
+    ApplicationUser originalUser = ComponentAccessor.getJiraAuthenticationContext().getLoggedInUser()
+    try {
+        // Elevate to ITSM service account — Insight IQL requires schema read permission
+        // which the REST endpoint caller may not have
+        def userManager = ComponentAccessor.getUserManager()
+        ApplicationUser itsmUser = userManager.getUserByName('DE10E20122')
+        if (itsmUser) {
+            ComponentAccessor.getJiraAuthenticationContext().setLoggedInUser(itsmUser)
+        } else {
+            log.warn("User DE10E20122 not found — Insight fetch running as current user, may fail")
+        }
+
+        def objectFacade = ComponentAccessor.getOSGiComponentInstanceOfType(ObjectFacade)
+        def iqlFacade = ComponentAccessor.getOSGiComponentInstanceOfType(IQLFacade)
+        def objectTypeAttributeFacade = ComponentAccessor.getOSGiComponentInstanceOfType(ObjectTypeAttributeFacade)
+
+        if (!objectFacade || !iqlFacade || !objectTypeAttributeFacade) {
+            log.error("Insight facades not available — OSGi services not registered")
+            return []
+        }
+
+        def objectSchemaId = 13
+        def iql = 'objectTypeId = 201 AND "ITSM Processes" IN ("Incident Management", "Service Management", "Change Management", "IT Licenses", "Identity & Access Management", "Permission Management") AND "Status" = Active'
+        List<ObjectBean> objects = iqlFacade.findObjectsByIQLAndSchema(objectSchemaId, iql)
+
+        def resolverGroups = []
+
+        objects.each { ObjectBean insightObject ->
+            def resolverGroup = [name: null, description: null]
+            def objectId = insightObject.id
+            def fullObject = objectFacade.loadObjectBean(objectId)
+
+            if (fullObject && fullObject.objectAttributeBeans) {
+                def nameAttr = fullObject.objectAttributeBeans.find { attr ->
+                    def attrDef = objectTypeAttributeFacade.loadObjectTypeAttributeBean(attr.objectTypeAttributeId)
+                    attrDef?.name == "Name"
+                }
+                def descriptionAttr = fullObject.objectAttributeBeans.find { attr ->
+                    def attrDef = objectTypeAttributeFacade.loadObjectTypeAttributeBean(attr.objectTypeAttributeId)
+                    attrDef?.name == "Description"
+                }
+
+                if (nameAttr) {
+                    def nameValues = nameAttr.objectAttributeValueBeans
+                    if (nameValues && !nameValues.isEmpty()) {
+                        def val = nameValues[0]
+                        resolverGroup.name = (val.hasProperty('referencedObject') && val.referencedObject)
+                            ? val.referencedObject.label
+                            : val.value
+                    }
+                }
+                if (descriptionAttr) {
+                    def descValues = descriptionAttr.objectAttributeValueBeans
+                    if (descValues && !descValues.isEmpty()) {
+                        def val = descValues[0]
+                        resolverGroup.description = (val.hasProperty('referencedObject') && val.referencedObject)
+                            ? val.referencedObject.label
+                            : val.value
+                    }
+                }
+            }
+
+            if (resolverGroup.name) {
+                resolverGroups.add(resolverGroup)
+            }
+        }
+
+        return resolverGroups
+
+    } catch (Exception e) {
+        log.error("Error fetching resolver groups from Insight: ${e.message}", e)
+        return []
+    } finally {
+        // Always restore original user context
+        ComponentAccessor.getJiraAuthenticationContext().setLoggedInUser(originalUser)
+    }
+}
+
+// ============================================================
+// HELPER: ASSETS CUSTOM FIELD
+// ============================================================
+
+def getAssetsFieldValueRouting(Issue issue, String fieldId) {
+    try {
+        def customFieldManager = ComponentAccessor.getCustomFieldManager()
+        def customField = customFieldManager.getCustomFieldObject(fieldId)
+
+        if (!customField) {
+            log.warn("Assets custom field ${fieldId} not found")
+            return null
+        }
+
+        def value = issue.getCustomFieldValue(customField)
+        if (value == null) return null
+
+        if (value instanceof List) {
+            return value.collect { obj ->
+                obj.hasProperty('label') ? obj.label : obj.toString()
+            }.join(", ")
+        } else {
+            if (value.hasProperty('label')) return value.label
+            if (value.hasProperty('objectKey')) return value.objectKey
+            return value.toString()
+        }
+
+    } catch (Exception e) {
+        log.warn("Error retrieving Assets field '${fieldId}': ${e.message}")
+        return null
+    }
+}
+
+// ============================================================
+// HELPER: CUSTOM FIELD
+// ============================================================
+
+def getCustomFieldValueRouting(Issue issue, String customFieldName) {
+    try {
+        def customFieldManager = ComponentAccessor.getCustomFieldManager()
+        def customField = customFieldManager.getCustomFieldObjects(issue).find {
+            it.name == customFieldName
+        }
+        if (customField) {
+            def value = issue.getCustomFieldValue(customField)
+            return value?.toString() ?: null
+        }
+    } catch (Exception e) {
+        log.warn("Error retrieving custom field '${customFieldName}': ${e.message}")
+    }
+    return null
+}
+
+// ============================================================
+// DIALOG FUNCTIONS
+// ============================================================
+
+def createRoutingLoadingDialog(String issueKey, String issueSummary) {
+    log.warn("Creating routing loading dialog for issue: ${issueKey}")
+
+    def dialog = """
+    <section role="dialog" id="sr-dialog" class="aui-layer aui-dialog2 aui-dialog2-large" aria-hidden="true" data-aui-remove-on-hide="true">
+        <header class="aui-dialog2-header">
+            <h2 class="aui-dialog2-header-main" style="max-width: 90% !important; line-height: 1.4; overflow: clip;">
+                &#x1F916; AI Routing Re-evaluation — ${issueKey}: ${issueSummary}
+            </h2>
+        </header>
+        <div class="aui-dialog2-content">
+            <div style="background-color: #e3fcef; border-left: 4px solid #00875a; padding: 12px; margin-bottom: 15px; border-radius: 3px;">
+                <strong>Analyzing ticket for updated routing recommendation...</strong>
+            </div>
+            <div id="routing-content" style="background-color: #f4f5f7; border: 1px solid #dfe1e6; border-radius: 6px; padding: 20px; min-height: 150px; display: flex; align-items: center; justify-content: center;">
+                <div style="text-align: center;">
+                    <div class="aui-lozenge aui-lozenge-current" style="margin-bottom: 15px;">
+                        <span class="aui-icon aui-icon-wait">Processing...</span>
+                        Evaluating routing...
+                    </div>
+                    <div style="color: #6b778c; font-size: 14px;">
+                        Analyzing ticket content with Kärcher Gemini AI...<br>
+                        <em>This usually takes 3-5 seconds</em>
+                    </div>
+                </div>
+            </div>
+        </div>
+        <footer class="aui-dialog2-footer">
+            <div class="aui-dialog2-footer-actions">
+                <button id="dialog-close-button" class="aui-button aui-button-link">Close</button>
+            </div>
+        </footer>
+    </section>
+
+    <script type="text/javascript">
+        (function() {
+            var issueKey = '${issueKey}';
+            var pollCount = 0;
+            var maxPolls = 30;
+
+            function pollRoutingStatus() {
+                pollCount++;
+
+                AJS.\$.ajax({
+                    url: '/rest/scriptrunner/latest/custom/checkRoutingStatus',
+                    type: 'GET',
+                    data: { issueKey: issueKey },
+                    success: function(response) {
+                        if (response.status === 'updated') {
+                            displayUpdated(response.summary);
+                        } else if (response.status === 'no_change') {
+                            displayConfirmed(response.resolverGroup);
+                        } else if (response.status === 'error') {
+                            displayError(response.error);
+                        } else if (response.status === 'processing' && pollCount < maxPolls) {
+                            setTimeout(pollRoutingStatus, 1000);
+                        } else {
+                            displayError('Request timed out. Please try again.');
+                        }
+                    },
+                    error: function(xhr, status, error) {
+                        displayError('Network error: ' + error);
+                    }
+                });
+            }
+
+            function displayUpdated(summary) {
+                var statusDiv = document.querySelector('div[style*="background-color: #e3fcef"]');
+                if (statusDiv) {
+                    statusDiv.style.backgroundColor = '#fff0b3';
+                    statusDiv.style.borderLeftColor = '#ff8b00';
+                    statusDiv.innerHTML = '<strong>&#x26A0;&#xFE0F; Routing Updated — New recommendation posted as a comment.</strong>';
+                }
+
+                var formattedSummary = summary
+                    .replace(/\\*\\*(.*?)\\*\\*/g, '<strong>\$1</strong>')
+                    .replace(/\\n/g, '<br>');
+
+                document.getElementById('routing-content').innerHTML =
+                    '<div style="line-height: 1.6; color: #42526e;">' +
+                    formattedSummary +
+                    '<div style="margin-top: 20px; padding-top: 15px; border-top: 1px solid #dfe1e6; font-size: 12px; color: #6b778c;">' +
+                    '<em>Generated by Kärcher Corporate Gemini API • ' + new Date().toLocaleString() + '</em>' +
+                    '</div></div>';
+            }
+
+            function displayConfirmed(resolverGroup) {
+                var statusDiv = document.querySelector('div[style*="background-color: #e3fcef"]');
+                if (statusDiv) {
+                    statusDiv.innerHTML = '<strong>&#x2705; Routing Confirmed — Recommendation unchanged. Short confirmation posted as a comment.</strong>';
+                }
+
+                document.getElementById('routing-content').innerHTML =
+                    '<div style="text-align: center; padding: 20px;">' +
+                    '<div style="font-size: 16px; color: #00875a; margin-bottom: 10px;"><strong>&#x2714; No Change Required</strong></div>' +
+                    '<div style="color: #42526e;">Resolver Group: <strong>' + resolverGroup + '</strong></div>' +
+                    '<div style="margin-top: 15px; font-size: 12px; color: #6b778c;"><em>A short confirmation comment has been added to the ticket.</em></div>' +
+                    '</div>';
+            }
+
+            function displayExpired(message) {
+                var statusDiv = document.querySelector('div[style*="background-color: #e3fcef"]');
+                if (statusDiv) {
+                    statusDiv.style.backgroundColor = '#fff3cd';
+                    statusDiv.style.borderLeftColor = '#ffc107';
+                    statusDiv.innerHTML = '<strong>&#x26A0;&#xFE0F; Result window expired</strong>';
+                }
+                document.getElementById('routing-content').innerHTML =
+                    '<div style="background-color: #fff3cd; border-left: 4px solid #ffc107; padding: 15px; border-radius: 3px;">' +
+                    '<p style="margin: 0; color: #856404;">' +
+                    '<strong>&#x26A0;&#xFE0F; Result window expired</strong><br><br>' +
+                    message +
+                    '</p></div>';
+            }
+
+            function displayError(errorMessage) {
+                document.getElementById('routing-content').innerHTML =
+                    '<div style="background-color: #ffebe6; border-left: 4px solid #de350b; padding: 15px; border-radius: 3px;">' +
+                    '<p style="margin: 0; color: #de350b;">' +
+                    '<strong>Error generating routing recommendation</strong><br>' +
+                    errorMessage +
+                    '</p></div>';
+            }
+
+            setTimeout(pollRoutingStatus, 1000);
+        })();
+    </script>
+    """
+
+    return Response.ok().type(MediaType.TEXT_HTML).entity(dialog.toString()).build()
+}
+
+def createNoChangeDialog(String issueKey, String issueSummary, String scenario) {
+    log.warn("Creating no-change dialog for issue: ${issueKey}, scenario: ${scenario}")
+
+    String message = scenario == "SCENARIO_1"
+        ? "No new information has been added to this ticket since the original AI routing recommendation. The existing recommendation stands — no re-evaluation needed and no new comment posted."
+        : "Re-evaluation confirmed the existing routing recommendation. A short confirmation comment has been posted to the ticket."
+
+    String icon = scenario == "SCENARIO_1" ? "&#x1F4CB;" : "&#x2705;"
+    String title = scenario == "SCENARIO_1" ? "No New Information" : "Routing Confirmed"
+
+    def dialog = """
+    <section role="dialog" id="sr-dialog" class="aui-layer aui-dialog2 aui-dialog2-medium" aria-hidden="true" data-aui-remove-on-hide="true">
+        <header class="aui-dialog2-header">
+            <h2 class="aui-dialog2-header-main" style="max-width: 90% !important; line-height: 1.4; overflow: clip;">
+                &#x1F916; AI Routing Re-evaluation — ${issueKey}: ${issueSummary}
+            </h2>
+        </header>
+        <div class="aui-dialog2-content">
+            <div style="background-color: #e3fcef; border-left: 4px solid #00875a; padding: 20px; border-radius: 3px; text-align: center;">
+                <div style="font-size: 32px; margin-bottom: 10px;">${icon}</div>
+                <div style="font-size: 16px; font-weight: bold; color: #00875a; margin-bottom: 10px;">${title}</div>
+                <p style="margin: 0; color: #42526e;">${message}</p>
+            </div>
+        </div>
+        <footer class="aui-dialog2-footer">
+            <div class="aui-dialog2-footer-actions">
+                <button id="dialog-close-button" class="aui-button aui-button-link">Close</button>
+            </div>
+        </footer>
+    </section>
+    """
+
+    return Response.ok().type(MediaType.TEXT_HTML).entity(dialog.toString()).build()
+}
+
+def createRoutingAlreadyProcessingDialog(String issueKey, String issueSummary) {
+    def dialog = """
+    <section role="dialog" id="sr-dialog" class="aui-layer aui-dialog2 aui-dialog2-medium" aria-hidden="true" data-aui-remove-on-hide="true">
+        <header class="aui-dialog2-header">
+            <h2 class="aui-dialog2-header-main">AI Routing Re-evaluation In Progress</h2>
+        </header>
+        <div class="aui-dialog2-content">
+            <div style="background-color: #fff3cd; border-left: 4px solid #ffc107; padding: 15px; border-radius: 3px;">
+                <p style="margin: 0; color: #856404;">
+                    <strong>Re-evaluation Already In Progress</strong><br>
+                    <strong>Issue:</strong> ${issueKey}: ${issueSummary}<br><br>
+                    A routing re-evaluation is currently being processed for this ticket.
+                    Please wait for the current process to complete.
+                    <br><br>
+                    <small>You can close this dialog and try again in a few seconds.</small>
+                </p>
+            </div>
+        </div>
+        <footer class="aui-dialog2-footer">
+            <div class="aui-dialog2-footer-actions">
+                <button id="dialog-close-button" class="aui-button aui-button-link">Close</button>
+            </div>
+        </footer>
+    </section>
+    """
+
+    return Response.ok().type(MediaType.TEXT_HTML).entity(dialog.toString()).build()
+}
+
+def createRoutingErrorDialog(String errorMessage, String issueKey, String issueSummary) {
+    log.warn("Creating routing error dialog. Error: ${errorMessage}")
+
+    def dialog = """
+    <section role="dialog" id="sr-dialog" class="aui-layer aui-dialog2 aui-dialog2-medium" aria-hidden="true" data-aui-remove-on-hide="true">
+        <header class="aui-dialog2-header">
+            <h2 class="aui-dialog2-header-main" style="max-width: 90% !important; line-height: 1.4; overflow: clip;">
+                &#x1F916; AI Routing Re-evaluation — ${issueKey ?: 'Error'}
+            </h2>
+        </header>
+        <div class="aui-dialog2-content">
+            <div style="background-color: #ffebe6; border-left: 4px solid #de350b; padding: 15px; border-radius: 3px;">
+                <p style="margin: 0; color: #de350b;">
+                    <strong>Error during routing re-evaluation</strong><br>
+                    ${errorMessage}<br><br>
+                    <small>Check ScriptRunner logs for more details.</small>
+                </p>
+            </div>
+        </div>
+        <footer class="aui-dialog2-footer">
+            <div class="aui-dialog2-footer-actions">
+                <button id="dialog-close-button" class="aui-button aui-button-link">Close</button>
+            </div>
+        </footer>
+    </section>
+    """
+
+    return Response.ok().type(MediaType.TEXT_HTML).entity(dialog.toString()).build()
+}
+
+// ============================================================
+// TTL CACHE (scoped to routing, separate from summary cache)
+// ============================================================
+
+class TTLCacheRoutingEntry {
+    String value
+    long expiryTime
+
+    TTLCacheRoutingEntry(String value, long ttlMillis) {
+        this.value = value
+        this.expiryTime = System.currentTimeMillis() + ttlMillis
+    }
+
+    boolean isExpired() {
+        return System.currentTimeMillis() > expiryTime
+    }
+}
+
+class TTLCacheRouting {
+    private static final ConcurrentHashMap<String, TTLCacheRoutingEntry> cache = new ConcurrentHashMap<>()
+    private static final Logger log = LoggerFactory.getLogger("TTLCacheRouting")
+
+    private static final long PROCESSING_TTL = 60000  // 60s
+    private static final long SUCCESS_TTL    = 90000  // 90s
+    private static final long ERROR_TTL      = 30000   // 30s
+
+    void put(String key, String value) {
+        long ttl = getTTLForValue(value)
+        cache.put(key, new TTLCacheRoutingEntry(value, ttl))
+    }
+
+    String get(String key) {
+        TTLCacheRoutingEntry entry = cache.get(key)
+        if (entry == null) return null
+        if (entry.isExpired()) {
+            cache.remove(key)
+            return null
+        }
+        return entry.value
+    }
+
+    String remove(String key) {
+        TTLCacheRoutingEntry entry = cache.remove(key)
+        return entry?.value
+    }
+
+    private long getTTLForValue(String value) {
+        if (value == "__PROCESSING__") return PROCESSING_TTL
+        if (value.startsWith("ERROR:")) return ERROR_TTL
+        return SUCCESS_TTL
+    }
+
+    int cleanupExpired() {
+        def expiredKeys = cache.entrySet()
+            .findAll { it.value.isExpired() }
+            .collect { it.key }
+        expiredKeys.each { cache.remove(it) }
+        return expiredKeys.size()
+    }
+}
+
+// ============================================================
+// SECURE API KEY STORAGE (scoped copy for this script)
+// ============================================================
+
+class SecureApiKeyStorageRouting {
+    private static final String ALGORITHM = "AES"
+
+    private static String getEncryptionKey() {
+        def jiraHome = System.getProperty("jira.home", "jira-stage-api-geminiKey")
+        String baseKey = jiraHome.replaceAll("[^a-zA-Z0-9]", "0")
+        if (baseKey.length() < 16) {
+            baseKey = (baseKey + "0000000000000000").substring(0, 16)
+        } else {
+            baseKey = baseKey.substring(0, 16)
+        }
+        return baseKey
+    }
+
+    static String getApiKey(String keyName) {
+        def applicationProperties = ComponentAccessor.getApplicationProperties()
+        String encrypted = applicationProperties.getString("scriptrunner.secure.${keyName}")
+        return encrypted ? decrypt(encrypted) : null
+    }
+
+    static String decrypt(String encryptedText) {
+        try {
+            SecretKeySpec secretKey = new SecretKeySpec(getEncryptionKey().getBytes(), ALGORITHM)
+            Cipher cipher = Cipher.getInstance(ALGORITHM)
+            cipher.init(Cipher.DECRYPT_MODE, secretKey)
+            byte[] decrypted = cipher.doFinal(Base64.getDecoder().decode(encryptedText))
+            return new String(decrypted)
+        } catch (Exception e) {
+            throw new RuntimeException("Decryption failed: ${e.message}", e)
+        }
+    }
+}
